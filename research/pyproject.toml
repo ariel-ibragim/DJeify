@@ -1,0 +1,47 @@
+[project]
+name = "djeify-research"
+version = "0.0.0"
+description = "Phase 0 research spike: analyze tracks, prototype transitions, render test mixes."
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "torch",
+    "torchaudio",
+    "numpy",
+    "scipy",
+    "soundfile",
+    "librosa",
+    "pyloudnorm",
+    "pedalboard",
+    "matplotlib",
+    "jupyterlab",
+    "ipywidgets",
+    "tqdm",
+    "demucs>=4.0.1",
+    "beat-this",
+    "faster-whisper>=1.2.1",
+    "essentia>=2.1b6.dev1389",
+    "allin1>=1.1.0",
+    "madmom",
+    "natten",
+    "transformers>=5.24.1",
+]
+
+[tool.uv]
+package = false
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu126" }
+torchaudio = { index = "pytorch-cu126" }
+beat-this = { git = "https://github.com/CPJKU/beat_this" }
+madmom = { git = "https://github.com/CPJKU/madmom" }
+natten = { workspace = true, editable = true }
+
+[[tool.uv.index]]
+name = "pytorch-cu126"
+url = "https://download.pytorch.org/whl/cu126"
+explicit = true
+
+[tool.uv.workspace]
+members = [
+    "shims/natten",
+]

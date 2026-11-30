@@ -1,0 +1,14 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+
+# Never commit audio or analysis caches
+*.mp3
+*.flac
+*.wav
+*.m4a
+*.ogg
+cache/
+out/
