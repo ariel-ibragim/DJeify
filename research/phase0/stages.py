@@ -20,6 +20,7 @@ from .common import (
     timed,
     todo,
 )
+from .sections import refine
 
 MAEST_NAME = "mtg-upf/discogs-maest-30s-pw-129e-519l"
 MAEST_REVISION = "6c35f32a350f74351870937d5ae0bae1d898d1df"  # pinned: model ships remote code
@@ -253,28 +254,14 @@ def build_profiles(tracks: list[Path], force: bool) -> None:
 
         beats = npz["beats"]
         downbeats = np.asarray(a1["downbeats"])
-        mix_db = npz["rms_mix"]
-        median_db = float(np.median(mix_db)) if len(mix_db) else 0.0
 
-        segments = []
-        for s in a1["segments"]:
-            idx = np.where((beats >= s["start"]) & (beats < s["end"]))[0]
-            seg = {
-                "start": s["start"],
-                "end": s["end"],
-                "label": s["label"],
-                "bars": int(((downbeats >= s["start"]) & (downbeats < s["end"])).sum()),
-            }
-            if len(idx):
-                seg["energy_rel_db"] = round(float(mix_db[idx].mean() - median_db), 2)
-                seg["vocal_ratio"] = round(float(npz["vocal_active"][idx].mean()), 2)
-                seg["lyric_ratio"] = round(float(npz["lyric_active"][idx].mean()), 2)
-                seg["stem_db"] = {k: round(float(npz[f"rms_{k}"][idx].mean()), 1) for k in STEMS}
-            if lyr:
-                words = [w[2] for seg_ in lyr["segments"] for w in seg_["words"] if s["start"] <= w[0] < s["end"]]
-                if words:
-                    seg["lyrics"] = " ".join(words)
-            segments.append(seg)
+        words = [w for seg_ in lyr["segments"] for w in seg_["words"]] if lyr else []
+        segments, beat_drops = refine(a1["segments"], beats, downbeats, npz, words, feat["duration"])
+        segments_raw = [
+            {"start": s["start"], "end": s["end"], "label": s["label"],
+             "bars": int(((downbeats >= s["start"]) & (downbeats < s["end"])).sum())}
+            for s in a1["segments"]
+        ]
 
         ibi = np.diff(beats)
         profile = {
@@ -297,5 +284,7 @@ def build_profiles(tracks: list[Path], force: bool) -> None:
             "genre_parents": genre["parents"] if genre else None,
             "language": lyr["language"] if lyr else None,
             "segments": segments,
+            "beat_drops": beat_drops,
+            "segments_raw": segments_raw,
         }
         save_json(CACHE / "profiles" / f"{t.stem}.json", profile)

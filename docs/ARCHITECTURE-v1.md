@@ -238,6 +238,20 @@ Maximize `Σ q − λ·length_deviation` — O(n²) per track.
 Because the best excerpt depends on its neighbors, keep the **top M ≈ 5 excerpt options per track** and let the
 sequencer choose (8.5).
 
+**Mixing rules from the first listening review (10 hip-hop tracks, Dec 2026).** These belong to the mixer, not
+the analysis: analysis labels and measures, and the mixer decides what to play.
+
+- **Default excerpt = the song without its intro and outro.** Every hand-picked "best part" ran from the first
+  full-beat section to the end of the last chorus, about 75–85% of the track. Shorter cuts are an option, not
+  the default.
+- **Skip an opening chorus** when it comes right after the intro and the chorus repeats later (a hook split
+  into two halves counts as one repeat). Don't apply this when the song opens with a verse.
+- **Skip sections flagged low-energy or tempo-change** (a verse where the beat thins out, a slowed verse) in
+  party-style mixes.
+- **An intro build** (partial beat with ad-libs or quiet talking before the first full-beat section) is a
+  prime place to bring the next song in, and the full-beat drop after it is the natural "cut on the 1" target.
+- **A 1-bar beat drop** (`break`) inside the song is a natural cut point.
+
 ### 8.3 Transition technique library ("DJ moves")
 
 | Technique | Requirements | Typical use |

@@ -51,7 +51,7 @@ def plot_track(track: Path) -> Path | None:
     for seg in prof["segments"]:
         ax_wave.axvspan(seg["start"], seg["end"], color=SECTION_COLORS.get(seg["label"], "#eeeeee"), alpha=0.8, lw=0)
         if seg["end"] - seg["start"] > 3:
-            ax_wave.text((seg["start"] + seg["end"]) / 2, 1.02, f"{seg['label']}\n{seg['bars']} bars",
+            ax_wave.text((seg["start"] + seg["end"]) / 2, 1.02, f"{seg['label']}{' (' + seg['tag'] + ')' if seg.get('tag') else ''}\n{seg['bars']} bars",
                          ha="center", va="bottom", fontsize=8, transform=ax_wave.get_xaxis_transform())
     ax_wave.fill_between(t, lo, hi, color="#252525", lw=0)
     for db in a1["downbeats"]:
