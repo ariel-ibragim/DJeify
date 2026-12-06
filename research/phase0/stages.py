@@ -226,6 +226,53 @@ def run_features(tracks: list[Path], force: bool) -> None:
             )
 
 
+MOOD_URL = "https://essentia.upf.edu/models"
+MOOD_HEADS = {  # name → (Essentia model, index of the class we keep)
+    "happy": ("mood_happy", 0), "sad": ("mood_sad", 1), "aggressive": ("mood_aggressive", 0),
+    "relaxed": ("mood_relaxed", 1), "party": ("mood_party", 1), "dark": ("timbre", 1),
+}
+
+
+def _model(rel: str) -> str:
+    p = CACHE / "models" / Path(rel).name
+    if not p.exists():
+        import urllib.request
+
+        p.parent.mkdir(parents=True, exist_ok=True)
+        urllib.request.urlretrieve(f"{MOOD_URL}/{rel}", p)
+    return str(p)
+
+
+def run_mood(tracks: list[Path], force: bool) -> None:
+    """Essentia mood classifiers (ONNX, Discogs-EffNet embeddings), one prediction per ~1 s window.
+
+    The planner averages them over the part of the song that plays, to compare songs' vibe."""
+    pending = todo("mood", tracks, force, ".npz")
+    if not pending:
+        return
+    import essentia.standard as es
+    import onnxruntime as ort
+
+    cpu = {"providers": ["CPUExecutionProvider"]}
+    with timed(f"mood (Essentia EffNet heads) on {len(pending)} tracks"):
+        emb = ort.InferenceSession(_model("feature-extractors/discogs-effnet/discogs-effnet-bsdynamic-1.onnx"), **cpu)
+        heads = {k: (ort.InferenceSession(_model(f"classification-heads/{m}/{m}-discogs-effnet-1.onnx"), **cpu), i)
+                 for k, (m, i) in MOOD_HEADS.items()}
+        mel = es.TensorflowInputMusiCNN()
+        for t in pending:
+            y, _ = librosa.load(t, sr=16000, mono=True)
+            frames = np.array([mel(f) for f in es.FrameGenerator(y.astype(np.float32), frameSize=512, hopSize=256,
+                                                                 startFromZero=True)])
+            starts = np.arange(0, len(frames) - 128, 62)
+            patches = np.stack([frames[i : i + 128] for i in starts]).astype(np.float32)
+            E = np.concatenate([emb.run(None, {emb.get_inputs()[0].name: patches[i : i + 64]})[1]
+                                for i in range(0, len(patches), 64)])
+            out = {k: h.run(None, {h.get_inputs()[0].name: E})[0][:, i] for k, (h, i) in heads.items()}
+            times = (starts + 64) * 256 / 16000  # patch centres, s
+            np.savez_compressed(cache_path("mood", t, ".npz"), times=times.astype(np.float32),
+                                **{k: v.astype(np.float32) for k, v in out.items()})
+
+
 # --------------------------------------------------------------------------- profile
 
 
