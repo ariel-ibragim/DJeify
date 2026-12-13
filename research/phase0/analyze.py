@@ -9,7 +9,7 @@ import argparse
 from pathlib import Path
 
 from .common import CACHE, list_tracks, load_json, timed
-from .stages import build_profiles, run_beats, run_features, run_genre, run_lyrics, run_structure
+from .stages import build_profiles, run_beats, run_features, run_genre, run_lyrics, run_mood, run_structure
 
 STAGES = {
     "structure": run_structure,
@@ -17,6 +17,7 @@ STAGES = {
     "genre": run_genre,
     "lyrics": run_lyrics,
     "features": run_features,
+    "mood": run_mood,
     "profile": build_profiles,
 }
 
