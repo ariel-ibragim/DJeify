@@ -1,11 +1,12 @@
 """Render a MixScript to one audio file.
 
-- Song bodies are copied untouched. Only blend overlaps are time-stretched (Rubber Band via pedalboard),
-  with the tempo ramping beat by beat from song A's tempo to song B's so both grids stay locked.
-- Blends are built from the Demucs stems: B's drums (and melody, if the keys fit) come in under A's last lines,
-  the bass swaps on the half, A's beat fades out, and B's vocals start on its drop. Vocals never overlap.
-  When B has no intro to play under A, its first bars (beat only) are looped instead.
-- Echo-out = the last beat of A repeated on the beat, each repeat quieter and thinner, then B drops.
+- Song A is always copied untouched (no stretching, no stems), so its last lines keep full quality.
+- Phrase mix: B's intro (or its outro / a loop of its intro, per the plan) is stretched onto A's last bars with
+  Rubber Band (pedalboard) and comes in under A's chorus one fader step per bar (20% → 80%, owner's "20 + 4×15"),
+  bass filtered out; the bass swaps on the last bar, and B's body starts untouched, on its own tempo, the moment
+  A's chorus ends — with B's pickup words ("His palms…") kept whole.
+- Brake: A slows to a stop like a turntable (pitch drops), then B drops.
+- Cut: A stops on the 1 and B starts on the 1.
 """
 
 from pathlib import Path
@@ -15,13 +16,15 @@ import soundfile as sf
 from pedalboard import Limiter, Pedalboard
 from scipy.signal import butter, sosfiltfilt
 
-from .common import SR, STEMS, stem_path
+from .common import SR
 from .plan import load_song, mmss
 
-XFADE = 0.012     # s, click guard at cuts
-PAD = 0.5         # s of untouched audio on each side of a stretched piece, used to splice it in
-ECHO_REPEATS = 7
-ECHO_FEEDBACK = 0.6
+XFADE = 0.012     # s, click guard at cuts and joins
+FADER = (0.2, 0.8)  # B's level on the first and last bar under A (linear gain); full once A's chorus ends
+BASS_HZ = 150
+BRAKE_BEATS = 2   # how long the vinyl break takes
+
+_LOW = butter(4, BASS_HZ, "low", fs=SR, output="sos")
 
 
 def _n(t: float) -> int:
@@ -66,57 +69,10 @@ def _ramp(t: np.ndarray, t0: float, t1: float, kind: str = "lin") -> np.ndarray:
     return {"lin": u, "in": np.sin(u * np.pi / 2), "out": np.cos(u * np.pi / 2)}[kind]
 
 
-def _beats_in(beats: np.ndarray, a: float, b: float) -> np.ndarray:
-    return beats[(beats >= a - 0.02) & (beats <= b + 0.02)]
-
-
-def _pair(ap: np.ndarray, bp: np.ndarray, m: float):
-    """Matching beat lists for A and B: every beat at 1:1, every other beat of the faster song in half time."""
-    if m == 2 and len(bp) == 2 * len(ap) - 1:
-        bp = bp[::2]
-    elif m == 0.5 and len(ap) == 2 * len(bp) - 1:
-        ap = ap[::2]
-    return (ap, bp) if len(ap) == len(bp) and len(ap) >= 2 else None
-
-
-def _blend_gains(ev: dict, incoming: bool):
-    """Per-stem gain curves over the overlap [g0, g1] (output clock)."""
-    g0, g1, beat, ok = ev["g0"], ev["g1"], ev["beat"], ev["keys_ok"]
-    D = g1 - g0
-    at = lambda u: g0 + u * D  # noqa: E731
-    last = 1 - beat / D
-
-    def gains(t: np.ndarray) -> dict:
-        swap = _ramp(t, at(0.5) - beat / 2, at(0.5) + beat / 2)
-        if incoming:
-            return {"drums": _ramp(t, at(0), at(0.5), "in"), "bass": swap,
-                    "other": _ramp(t, at(0.25), at(0.5), "in") if ok else _ramp(t, at(last), g1, "in"),
-                    "vocals": _ramp(t, g1 - beat / 2, g1, "in")}
-        return {"drums": _ramp(t, at(0.375), at(0.75), "out"), "bass": 1 - swap,
-                "other": _ramp(t, at(0.5), g1 if ok else at(last), "out"),
-                "vocals": _ramp(t, g1, g1 + beat, "out")}
-
-    return gains
-
-
-def _src(x: np.ndarray, a: float, b: float, loop, mute_loop: bool) -> np.ndarray:
-    """Source audio for [a, b]; times before a looped entry map into the loop."""
-    if not loop or a >= loop[1]:
-        return _slice(x, a, b)
-    v0, E, span = loop
-    tv = a + np.arange(_n(b) - _n(a)) / SR
-    real = np.where(tv < E, E + np.mod(tv - v0, span), tv)
-    idx = np.clip(np.round(real * SR).astype(int), 0, len(x) - 1)
-    out = x[idx]
-    if mute_loop:
-        out[tv < E] = 0
-    return out
-
-
 def timeline(ms: dict) -> tuple[list, list, list]:
     """Where every song sits on the output clock. Returns (songs, per-track placement, events)."""
     songs = [load_song(t["name"], t["path"]) for t in ms["tracks"]]
-    T = [{"ramp_in": None, "ramp_out": None, "loop": None, "tail": 0.0} for _ in songs]
+    T = [{"pre": None} for _ in songs]
     first = ms["tracks"][0]
     T[0]["src_start"], T[0]["offset"] = first["play_from"], -first["play_from"]
     events = []
@@ -124,99 +80,82 @@ def timeline(ms: dict) -> tuple[list, list, list]:
         a, b, A, B = songs[k], songs[k + 1], T[k], T[k + 1]
         X, E = ms["tracks"][k]["exit"], ms["tracks"][k + 1]["entry"]
         tX = X + A["offset"]
-        if tr["type"] == "blend":
-            nb, mb, m, L = tr["bars"], tr["b_bars"], tr["ratio"], tr["loop"]
-            ia, ib = a.bar_at(X), b.bar_at(E)
-            ap, adb = _beats_in(a.beats, a.downbeats[ia - nb], X), a.downbeats[ia - nb : ia + 1]
-            if L:  # virtual intro for B: its first L bars, repeated, ending at its entry
-                span = float(b.downbeats[ib + L] - E)
-                v0 = E - (mb // L) * span
-                one = _beats_in(b.beats, E, E + span)[:-1] - E
-                bp = np.append(np.concatenate([one + v0 + r * span for r in range(mb // L)]), E)
-                bdb = np.append(np.concatenate([b.downbeats[ib : ib + L] - E + v0 + r * span for r in range(mb // L)]), E)
-                B["loop"] = (v0, E, span)
-            else:
-                bp, bdb = _beats_in(b.beats, b.downbeats[ib - mb], E), b.downbeats[ib - mb : ib + 1]
-            pair = _pair(ap, bp, m) or _pair(adb, bdb, m)
-            ap, bp = pair
-            K = len(ap) - 1
-            ibi_a, ibi_b = (ap[-1] - ap[0]) / K, (bp[-1] - bp[0]) / K
-            g = [ap[0] + A["offset"]]
-            for j in range(K):
-                g.append(g[-1] + ibi_a + (ibi_b - ibi_a) * (j + 0.5) / K)
-            g = np.asarray(g)
-            A["ramp_out"], A["src_end"], A["tail"] = (ap, g), float(ap[-1]), ibi_b
-            B["ramp_in"], B["src_start"], B["offset"] = (bp, g), float(bp[0]), float(g[-1] - bp[-1])
-            events.append({"type": "blend", "k": k, "g0": g[0], "g1": g[-1], "beat": ibi_b, "keys_ok": tr["keys_ok"]})
-            tr["at"] = round(float(g[0]), 2)
+        if tr["type"] == "phrase":
+            n, m, ia = tr["bars"], tr["ratio"], a.bar_at(X)
+            ga = a.downbeats[ia - n : ia + 1] + A["offset"]          # A's last n bars on the output clock
+            v, blocks, t0 = [], [], 0.0                              # B's virtual intro: its blocks back to back
+            for i, nb in tr["blocks"]:
+                d = b.downbeats[i : i + nb + 1]
+                v += list(d[:-1] - d[0] + t0)
+                blocks.append((float(d[0]), float(d[-1])))
+                t0 += d[-1] - d[0]
+            v = np.append(v, t0)
+            if m == 2:
+                v = v[::2]
+            elif m == 0.5:
+                ga = ga[::2]
+            keys = [(float(s), float(g - ga[0])) for s, g in zip(v, ga)] + [(t0 + XFADE * 4, ga[-1] - ga[0] + XFADE * 4)]
+            pu = tr.get("pickup", 0.0)                               # B's line starts this long before its 1
+            B["pre"] = {"blocks": blocks, "keys": keys, "g0": float(ga[0]), "join": float(ga[-1] - pu)}
+            B["src_start"], B["offset"] = E - pu, float(ga[-1] - E)
+            A["src_end"] = X + a.ibi / 2                              # let A's last syllable ring half a beat
+            bars = a.downbeats[ia - n : ia + 1] + A["offset"]
+            events.append({"type": "phrase", "k": k, "g0": float(ga[0]), "g1": float(ga[-1]), "bars": bars.tolist(),
+                           "swap": float(bars[-2]), "beat": a.ibi})
+            tr["at"] = round(float(ga[0]), 2)
         else:
             A["src_end"] = X + XFADE
-            tB = tX + (a.bar_s if tr["type"] == "echo" else 0.0)
+            tB = tX + (BRAKE_BEATS * a.ibi if tr["type"] == "brake" else 0.0)
             B["src_start"], B["offset"] = E, tB - E
-            events.append({"type": tr["type"], "k": k, "t": tX, "tB": tB, "beat": a.ibi})
+            events.append({"type": tr["type"], "k": k, "t": tX, "tB": tB, "src": X})
             tr["at"] = round(float(tX), 2)
     T[-1]["src_end"] = ms["tracks"][-1]["play_to"]
     for P in T:
-        P["tgt_start"] = float(P["ramp_in"][1][0]) if P["ramp_in"] else P["src_start"] + P["offset"]
-        P["tgt_end"] = float(P["ramp_out"][1][-1]) + P["tail"] if P["ramp_out"] else P["src_end"] + P["offset"]
+        P["tgt_start"] = P["pre"]["g0"] if P["pre"] else P["src_start"] + P["offset"]
+        P["tgt_end"] = P["src_end"] + P["offset"]
     return songs, T, events
 
 
-def _render_track(x: np.ndarray, stems: dict, P: dict, gains_in=None, gains_out=None) -> np.ndarray:
-    """One song on the output clock (no gain yet): untouched body + stretched blend pieces spliced in.
-    Blend pieces are mixed from the stems with per-stem gain curves (gains_* map output time → stem gains)."""
+def _render_track(x: np.ndarray, P: dict) -> np.ndarray:
+    """One song on the output clock (no gain yet): B's stretched pre-intro (if any), then the untouched body."""
     t0, off = P["tgt_start"], P["offset"]
     y = np.zeros((_n(P["tgt_end"]) - _n(t0), 2), np.float32)
-    body_s = float(P["ramp_in"][0][-1]) if P["ramp_in"] else P["src_start"]
-    body_e = float(P["ramp_out"][0][0]) if P["ramp_out"] else P["src_end"]
-    body = _slice(x, body_s, body_e)
-    i = _n(body_s + off - t0)
+    body = _slice(x, P["src_start"], P["src_end"])
+    i = _n(P["src_start"] + off - t0)
     y[i : i + len(body)] = body[: len(y) - i]
-
-    def splice(piece, at, fade_a, fade_b, piece_first):
-        j = _n(at - t0)
-        seg = y[j : j + len(piece)]
-        t = np.arange(len(seg)) / SR + at
-        w = _ramp(t, fade_a, fade_b)[:, None]  # 0 → 1 across the splice
-        w = 1 - w if piece_first else w
-        seg[:] = seg * (1 - w) + piece[: len(seg)] * w
-
-    def mixdown(srcs: dict, keys: list, t_start: float, gains) -> np.ndarray:
-        out = None
-        for name, src in srcs.items():
-            piece = _stretch(src, keys)
-            gn = gains(t_start + np.arange(len(piece)) / SR)[name][:, None]
-            out = piece * gn if out is None else out + piece * gn
-        return out
-
-    if P["ramp_in"]:
-        bp, g = P["ramp_in"]
-        srcs = {k: _src(v, bp[0], bp[-1] + PAD, P["loop"], k == "vocals") for k, v in stems.items()}
-        keys = [(s - bp[0], gg - g[0]) for s, gg in zip(bp, g)] + [(bp[-1] + PAD - bp[0], g[-1] + PAD - g[0])]
-        splice(mixdown(srcs, keys, g[0], gains_in), g[0], g[-1] + PAD * 0.25, g[-1] + PAD * 0.75, piece_first=True)
-    if P["ramp_out"]:
-        ap, g = P["ramp_out"]
-        tail = P["tail"]
-        srcs = {k: _slice(v, ap[0] - PAD, ap[-1] + tail) for k, v in stems.items()}
-        keys = ([(0.0, 0.0)] + [(s - ap[0] + PAD, gg - g[0] + PAD) for s, gg in zip(ap, g)]
-                + [(ap[-1] - ap[0] + PAD + tail, g[-1] - g[0] + PAD + tail)])
-        piece = mixdown(srcs, keys, g[0] - PAD, gains_out)
-        splice(piece, g[0] - PAD, g[0] - PAD * 0.75, g[0] - PAD * 0.25, piece_first=False)
+    if P["pre"]:
+        pre = P["pre"]
+        src = np.concatenate([_slice(x, a, b) for a, b in pre["blocks"]] + [_slice(x, P["src_start"], P["src_start"] + XFADE * 4)])
+        piece = _stretch(src, pre["keys"])
+        j = _n(pre["join"] - t0)                                     # the body (from B's pickup) takes over at join
+        piece = piece[: j + _n(XFADE * 4)]
+        w = np.ones(len(piece), np.float32)
+        k0 = max(0, len(piece) - _n(XFADE * 4))
+        w[k0:] = np.linspace(1, 0, len(piece) - k0)
+        y[: len(piece)] = piece * w[:, None] + y[: len(piece)] * (1 - w[:, None])
     return y
 
 
-def _echo_tail(y: np.ndarray, t0: float, tX: float, beat: float) -> tuple[np.ndarray, float]:
-    """The last beat before tX, repeated every beat: quieter and thinner each time."""
-    j1 = _n(tX - t0)
-    src = y[max(0, j1 - _n(beat)) : j1]
-    out = np.zeros((_n(beat) * ECHO_REPEATS + len(src), 2), np.float32)
-    for r in range(ECHO_REPEATS):
-        hp = butter(2, min(150 * 1.7**r, SR / 2 - 1000), "high", fs=SR, output="sos")
-        rep = sosfiltfilt(hp, src, axis=0).astype(np.float32) * (0.8 * ECHO_FEEDBACK**r)
-        fade = np.linspace(1, 0, len(rep))[:, None] ** 0.5 if r == ECHO_REPEATS - 1 else 1.0
-        j = _n(beat) * r
-        out[j : j + len(rep)] += rep * fade
-    return out, tX
+def _fader(t: np.ndarray, bars: list[float], beat: float) -> np.ndarray:
+    """B's level under A: a step up on each of A's downbeats from FADER[0] to FADER[1], then 1 when A's chorus
+    ends. Each step glides over an eighth of a beat so it doesn't click."""
+    n = len(bars) - 1
+    lv = np.linspace(*FADER, n) if n > 1 else np.array([FADER[1]])
+    g = np.zeros_like(t, dtype=np.float32)
+    prev = 0.0
+    for b0, level in zip(bars[:-1], list(lv)):
+        g += (level - prev) * _ramp(t, b0, b0 + beat / 8)
+        prev = level
+    return g + (1 - prev) * _ramp(t, bars[-1] - beat / 8, bars[-1])
+
+
+def _brake(x: np.ndarray, src_t: float, dur: float) -> np.ndarray:
+    """Turntable stop: playback speed falls linearly from 1 to 0 over dur seconds (pitch drops with it)."""
+    tau = np.arange(_n(dur)) / SR
+    pos = src_t + tau - tau**2 / (2 * dur)                           # ∫ speed
+    idx = pos * SR
+    out = np.stack([np.interp(idx, np.arange(len(x)), x[:, c]) for c in range(2)], 1).astype(np.float32)
+    return out * np.linspace(1, 0.3, len(out))[:, None]
 
 
 def _gain_db(y: np.ndarray, env: np.ndarray, target: float) -> float:
@@ -236,31 +175,34 @@ def render(ms: dict, out_path: Path) -> Path:
     mix = np.zeros((_n(total), 2), np.float32)
     for k, (song, P) in enumerate(zip(songs, T)):
         print(f"    rendering {k + 1}/{len(songs)}: {song.name[:60]}", flush=True)
-        ev_in = next((e for e in events if e["type"] == "blend" and e["k"] + 1 == k), None)
-        ev_out = next((e for e in events if e["type"] == "blend" and e["k"] == k), None)
-        stems = {st: _read(str(stem_path(Path(song.path), st))) for st in STEMS} if ev_in or ev_out else {}
-        y = _render_track(_read(song.path), stems, P,
-                          _blend_gains(ev_in, True) if ev_in else None, _blend_gains(ev_out, False) if ev_out else None)
-        del stems
+        x = _read(song.path)
+        y = _render_track(x, P)
         t = np.arange(len(y)) / SR + P["tgt_start"]
-        env = np.ones(len(y), np.float32)
-        tails = []
+        env, low = np.ones(len(y), np.float32), np.ones(len(y), np.float32)
+        extras = []
         for ev in events:
-            if ev["type"] == "blend":
-                continue                                      # handled by the stem gains
-            if ev["k"] == k:                                  # cut / echo, outgoing
+            out, inc = ev["k"] == k, ev["k"] + 1 == k
+            if ev["type"] == "phrase" and out:                       # A: full until its chorus ends; bass out on the last bar
+                env *= _ramp(t, ev["g1"], ev["g1"] + ev["beat"] / 2, "out")
+                low *= 1 - _ramp(t, ev["swap"] - ev["beat"] / 4, ev["swap"] + ev["beat"] / 4)
+            elif ev["type"] == "phrase" and inc:                     # B: one fader step per bar, bass on the last bar
+                env *= _fader(t, ev["bars"], ev["beat"])
+                low *= _ramp(t, ev["swap"] - ev["beat"] / 4, ev["swap"] + ev["beat"] / 4)
+            elif out:                                                # cut / brake: A stops on the 1
                 env *= _ramp(t, ev["t"], ev["t"] + XFADE, "out")
-                if ev["type"] == "echo":
-                    tails.append(_echo_tail(y, P["tgt_start"], ev["t"], ev["beat"]))
-            elif ev["k"] + 1 == k:                            # cut / echo, incoming
+                if ev["type"] == "brake":
+                    extras.append((_brake(x, ev["src"], ev["tB"] - ev["t"]), ev["t"]))
+            elif inc:
                 env *= _ramp(t, ev["tB"], ev["tB"] + 0.005)
+        if (low < 1).any():
+            y = y - (1 - low)[:, None] * sosfiltfilt(_LOW, y, axis=0).astype(np.float32)
         gain = 10 ** (_gain_db(y, env, ms["target_lufs"]) / 20)
         ms["tracks"][k]["gain_db"] = round(20 * np.log10(gain), 2)
         j = _n(P["tgt_start"])
         mix[j : j + len(y)] += y * env[:, None] * gain
-        for tail, at in tails:
+        for piece, at in extras:
             j = _n(at)
-            mix[j : j + len(tail)] += tail[: len(mix) - j] * gain
+            mix[j : j + len(piece)] += piece[: len(mix) - j] * gain
 
     end = _n(max(P["tgt_end"] for P in T)) + _n(2)
     mix = mix[:end]
@@ -292,4 +234,6 @@ def tracklist(ms: dict) -> str:
             lines.append(f"{mmss(x['at'])}  {tr['name']}\n       ↳ {x['type']}: {x['reason']}")
         if tr["notes"]:
             lines.append(f"       note: {'; '.join(tr['notes'])}")
+    if ms.get("skipped"):
+        lines.append("\nLeft out (no song they fit next to): " + "; ".join(ms["skipped"]))
     return "\n".join(lines) + "\n"

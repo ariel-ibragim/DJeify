@@ -19,11 +19,12 @@ def main() -> None:
     ap.add_argument("music_dir", type=Path)
     ap.add_argument("--plan-only", action="store_true", help="write the plan and tracklist, skip audio")
     ap.add_argument("--name", default=f"mix-{date.today().isoformat()}")
+    ap.add_argument("--smooth", action="store_true", help="real blends only: the longest chain of songs that blend")
     args = ap.parse_args()
 
     tracks = [t for t in list_tracks(args.music_dir) if (CACHE / "profiles" / f"{t.stem}.json").exists()]
     print(f"{len(tracks)} analyzed songs")
-    ms = plan(tracks)
+    ms = plan(tracks, smooth=args.smooth)
     timeline(ms)  # fills in each transition's time on the mix clock
     out_dir = OUT / "mix"
     save_json(out_dir / f"{args.name}.mixscript.json", ms)
